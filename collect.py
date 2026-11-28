@@ -156,7 +156,7 @@ def strip_html(s):
 
 def parse_date(s):
     s = (s or "").strip()
-    for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%a, %d %b %Y %H:%M:%S %Z", "%Y-%m-%d", "%d %b %Y", "%d %B %Y", "%b %d, %Y"):
+    for fmt in ("%a, %d %b %Y %H:%M:%S %z", "%a, %d %b %Y %H:%M:%S %Z", "%Y-%m-%d", "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y"):
         try:
             return dt.datetime.strptime(s, fmt).date()
         except ValueError:
@@ -427,22 +427,77 @@ def write_feeds(jobs):
         json.dump(index, f, ensure_ascii=False, separators=(",", ":"))
     print(f"Wrote {len(index)} alert feeds → {base}")
 
+# ---------------------------------------------------------------- Asian Development Bank
+ADB_URL = "https://www.adb.org/work-with-us/careers/current-opportunities"
+ADB_GRADE = re.compile(r"\b(M[1-9]|TI[1-9]|TL[1-9]|IS[1-9]|ES[1-9]|AS[1-9]|PL[1-9]|D[1-2])\b")
+DATE_RE = re.compile(r"\b(\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}, \d{4}|\d{4}-\d{2}-\d{2})")
+
+def _plain(h):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
+
+def from_adb():
+    """Asian Development Bank: its public 'current opportunities' page, which lists every open vacancy."""
+    raw = fetch(ADB_URL, headers={"Accept": "text/html"}, tries=2)
+    if not raw:
+        return []
+    page = raw.decode("utf-8", "replace")
+    links = re.finditer(r'<a\b[^>]*href="((?:https?://www\.adb\.org)?/careers/(\d{5,7}))[^"]*"[^>]*>(.*?)</a>', page, flags=re.S | re.I)
+    refs, order = {}, []
+    for m in links:
+        ref, txt = m.group(2), _plain(m.group(3))
+        if ref not in refs:
+            refs[ref] = {"start": m.start(), "title": ""}
+            order.append(ref)
+        if len(txt) > len(refs[ref]["title"]) and not re.fullmatch(r"(apply|details?|more|read more|view)\W*", txt, flags=re.I):
+            refs[ref]["title"] = txt
+    manila = geocode("Manila", "PH")
+    out = []
+    for i, ref in enumerate(order):
+        a = refs[ref]["start"]
+        b = refs[order[i + 1]]["start"] if i + 1 < len(order) else a + 4000
+        own = _plain(page[a:b])
+        title = re.sub(r"\s*\(?\bRef(?:erence)?\.?\s*(No\.?)?\s*\d{5,7}\)?", "", refs[ref]["title"]).strip(" -–")
+        if not title:
+            continue
+        dates = [parse_date(d) for d in DATE_RE.findall(own)]
+        dates = [d for d in dates if d and d >= TODAY - dt.timedelta(days=1)]
+        close = max(dates) if dates else None
+        gm = ADB_GRADE.search(own)
+        g = None
+        if re.search(r"resident mission|regional office|country office|field office", own, flags=re.I):
+            iso2 = country_from_text(own)
+            if iso2 and iso2 != "PH":
+                g = (None, iso2, None, None)
+        g = g or manila or (None, "PH", None, None)
+        out.append({"t": title, "org": "ADB", "grade": gm.group(1) if gm else "", "cat": "", "station": "",
+                    "geo": g, "close": close.isoformat() if close else "", "posted": TODAY.isoformat(),
+                    "url": f"https://www.adb.org/careers/{ref}", "src": "ADB careers"})
+    return out
+
 # ---------------------------------------------------------------- main
+SRC_NAMES = {"UN Careers": ("UN Careers",), "UNICEF Careers": ("UNICEF Careers",), "ReliefWeb": ("ReliefWeb",),
+             "ADB": ("ADB careers",)}
+
 def main():
     appname = os.environ.get("RW_APPNAME", "").strip()
-    sources = {}
-    print("UN Careers …")
-    un = from_un_careers(); sources["UN Careers"] = len(un)
-    print(f"  {len(un)} items")
-    print("UNICEF Careers …")
-    uc = from_unicef(); sources["UNICEF Careers"] = len(uc)
-    print(f"  {len(uc)} items")
-    if appname:
-        print("ReliefWeb API …"); rw = from_reliefweb_api(appname)
-    else:
-        print("ReliefWeb RSS …"); rw = from_reliefweb_rss()
-    sources["ReliefWeb"] = len(rw)
-    print(f"  {len(rw)} items")
+    sources, errors = {}, {}
+
+    def run(name, fn, *a):
+        print(f"{name} …")
+        try:
+            items = fn(*a)
+        except Exception as e:  # noqa: BLE001 — one broken source must never stop the others
+            print(f"  ! {name} failed: {e}", file=sys.stderr)
+            errors[name] = str(e)[:200]
+            items = []
+        sources[name] = len(items)
+        print(f"  {len(items)} items")
+        return items
+
+    un = run("UN Careers", from_un_careers)
+    uc = run("UNICEF Careers", from_unicef)
+    rw = run("ReliefWeb", from_reliefweb_api, appname) if appname else run("ReliefWeb", from_reliefweb_rss)
+    adb = run("ADB", from_adb)
 
     # remember when each job was first collected, so the map can flag new jobs
     prev = {}
@@ -452,10 +507,26 @@ def main():
         for oj in old.get("jobs", []):
             prev[oj.get("url")] = oj.get("first_seen") or oj.get("posted") or TODAY.isoformat()
     except (OSError, ValueError):
-        pass
+        old = {}
+    # if a source is briefly unreachable, keep its jobs from the last good run (for up to 3 days)
+    last_ok = dict(old.get("last_ok") or {})
+    now = dt.datetime.now(dt.timezone.utc)
+    carried = []
+    for name, n in sources.items():
+        if n:
+            last_ok[name] = now.strftime("%Y-%m-%dT%H:%MZ")
+            continue
+        try:
+            fresh = now - dt.datetime.strptime(last_ok.get(name, ""), "%Y-%m-%dT%H:%MZ").replace(tzinfo=dt.timezone.utc) < dt.timedelta(days=3)
+        except ValueError:
+            fresh = False
+        if fresh:
+            keep = [dict(oj, _carried=True) for oj in old.get("jobs", []) if oj.get("src") in SRC_NAMES.get(name, (name,))]
+            carried += keep
+            print(f"  {name}: none this run, keeping {len(keep)} from the last good run")
 
     seen, jobs, unplaced = set(), [], 0
-    for j in un + uc + rw:
+    for j in un + uc + rw + adb + carried:
         if not j["url"] or j["url"] in seen or not j["t"]:
             continue
         seen.add(j["url"])
@@ -466,6 +537,9 @@ def main():
             except ValueError:
                 j["close"] = ""
         j["first_seen"] = prev.get(j["url"]) or (TODAY.isoformat() if prev else j.get("posted") or TODAY.isoformat())
+        if j.pop("_carried", False):
+            jobs.append(j)
+            continue
         g = j.pop("geo")
         if not g:
             unplaced += 1
@@ -484,10 +558,12 @@ def main():
     payload = {
         "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
         "sources": sources,
+        "errors": errors,
+        "last_ok": last_ok,
         "count": len(jobs),
         "new_today": sum(1 for j in jobs if j["first_seen"] == TODAY.isoformat()),
         "unplaced": unplaced,
-        "attribution": "Job data: UN Careers (careers.un.org) and ReliefWeb (reliefweb.int, UN OCHA). Places: GeoNames (CC BY 4.0).",
+        "attribution": "Job data: UN Careers, UNICEF Careers, ReliefWeb (UN OCHA) and ADB careers. Places: GeoNames (CC BY 4.0).",
         "jobs": jobs,
     }
     if not jobs:
