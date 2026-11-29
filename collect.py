@@ -135,6 +135,8 @@ def capital_point(iso2):
     return (g[2], g[3]) if g and g[2] is not None else (None, None)
 
 # ---------------------------------------------------------------- helpers
+LAST_ERR = [""]
+
 def fetch(url, data=None, headers=None, tries=3):
     for i in range(tries):
         try:
@@ -143,6 +145,7 @@ def fetch(url, data=None, headers=None, tries=3):
                 return r.read()
         except Exception as e:  # noqa: BLE001
             print(f"  ! {url[:90]} → {e}", file=sys.stderr)
+            LAST_ERR[0] = f"{url[:80]}: {e}"[:200]
             time.sleep(2 * (i + 1))
     return None
 
@@ -450,6 +453,8 @@ def from_adb():
             order.append(ref)
         if len(txt) > len(refs[ref]["title"]) and not re.fullmatch(r"(apply|details?|more|read more|view)\W*", txt, flags=re.I):
             refs[ref]["title"] = txt
+    if not order:
+        LAST_ERR[0] = f"ADB page loaded ({len(page)} bytes) but no /careers/ links were found"
     manila = geocode("Manila", "PH")
     out = []
     for i, ref in enumerate(order):
@@ -484,6 +489,7 @@ def main():
 
     def run(name, fn, *a):
         print(f"{name} …")
+        LAST_ERR[0] = ""
         try:
             items = fn(*a)
         except Exception as e:  # noqa: BLE001 — one broken source must never stop the others
@@ -491,6 +497,8 @@ def main():
             errors[name] = str(e)[:200]
             items = []
         sources[name] = len(items)
+        if not items and name not in errors:
+            errors[name] = LAST_ERR[0] or "reached the site but found no vacancies (page layout may have changed)"
         print(f"  {len(items)} items")
         return items
 
